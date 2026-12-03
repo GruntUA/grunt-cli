@@ -481,7 +481,9 @@ def _update_runtimes() -> None:
                 runtime_dir, "upgrade", quiet=True, status=status
             ):
                 after = versions.mise_tools(mise_bin, runtime_dir)
-                if lines := versions.changes(before, after):
+                if before is None or after is None:  # версій не прочитали
+                    console.print("  [green]✓[/green] Рантайми з mise.toml оновлені")
+                elif lines := versions.changes(before, after):
                     console.print("  [green]✓[/green] Рантайми з mise.toml оновлені:")
                     versions.print_changes(lines)
                 else:
@@ -961,8 +963,12 @@ def _update_python_packages() -> bool:
     return False
 
 
-def _report_versions(before: dict[str, str], after: dict[str, str]) -> None:
-    """Під рядками кроку — які пакети змінили версію (нове середовище — скільки встановлено)."""
+def _report_versions(before: dict[str, str] | None, after: dict[str, str] | None) -> None:
+    """Під рядками кроку — які пакети змінили версію (нове середовище — скільки встановлено).
+
+    Знімок, якого не вдалося зняти (None), — нічого не показуємо, а не «все прибрано»."""
+    if before is None or after is None:
+        return
     if not before and after:
         console.print(f"    [dim]встановлено пакетів: {len(after)}[/dim]")
         return
@@ -1619,8 +1625,8 @@ def update(
     # Версії пакетів «до»: кроки 5 і 6 покажуть, з якої версії на яку змінились.
     start_apps = _find_apps_dir()
     npm_dir = start_apps / "grunt" if start_apps else None
-    py_before = {} if skip_packages else versions.python_packages(helpers.get_venv_python())
-    npm_before = {} if skip_npm else versions.npm_packages(npm_dir)
+    py_before = None if skip_packages else versions.python_packages(helpers.get_venv_python())
+    npm_before = None if skip_npm else versions.npm_packages(npm_dir)
 
     updated_something = False
 

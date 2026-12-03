@@ -2,7 +2,8 @@
 
 Знімок — ``{назва: версія}``; :func:`changes` порівнює два знімки
 й дає рядки ``назва 1.0 → 1.1``, ``+ назва 2.0`` (нове), ``- назва 1.0`` (прибране).
-Знімки не падають: чого не вдалося прочитати — того просто немає у знімку.
+Знімки не падають: знімок, який не вдалося зняти, — None (тоді зміни не
+показуємо: інакше «до» або «після» виглядало б порожнім середовищем).
 """
 
 from __future__ import annotations
@@ -50,26 +51,34 @@ def _run(cmd: list[str], cwd: Path | None = None) -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
-def python_packages(python: str | Path | None) -> dict[str, str]:
-    """Пакети середовища, якому належить інтерпретатор *python* (venv проєкту)."""
+def python_packages(python: str | Path | None) -> dict[str, str] | None:
+    """Пакети середовища, якому належить інтерпретатор *python* (venv проєкту).
+
+    Venv ще немає — ``{}`` (порожнє середовище); не вдалося прочитати — None.
+    """
     if not python or not Path(python).exists():
         return {}
     out = _run([str(python), "-c", _PY_LIST])
+    if out is None:
+        return None
     try:
-        data = json.loads(out or "{}")
+        data = json.loads(out)
     except ValueError:
-        return {}
+        return None
     return {_norm(name): str(version) for name, version in data.items()}
 
 
-def npm_packages(app_dir: Path | None) -> dict[str, str]:
-    """Прямі npm-залежності з package.json — версії, які справді лежать у node_modules."""
+def npm_packages(app_dir: Path | None) -> dict[str, str] | None:
+    """Прямі npm-залежності з package.json — версії, які справді лежать у node_modules.
+
+    Без package.json — None; ще не встановлене (немає node_modules) — пропущене.
+    """
     if app_dir is None:
-        return {}
+        return None
     try:
         manifest = json.loads((app_dir / "package.json").read_text())
     except (OSError, ValueError):
-        return {}
+        return None
     names = {name for key in _NPM_DEP_KEYS for name in manifest.get(key) or {}}
     versions = {}
     for name in names:
@@ -123,18 +132,24 @@ def tool_version(cmd: list[str]) -> str | None:
     return first_version(_run(cmd))
 
 
-def mise_tools(mise: str | None, cwd: Path | None) -> dict[str, str]:
-    """Рантайми з mise.toml у *cwd* (node, uv …) — встановлені зараз версії."""
+def mise_tools(mise: str | None, cwd: Path | None) -> dict[str, str] | None:
+    """Рантайми з mise.toml у *cwd* (node, uv …) — встановлені зараз версії.
+
+    Налаштований, але ще не встановлений рантайм у знімок не входить: його
+    встановлення тоді видно як ``+ node 26.14.0``. Не вдалося прочитати — None.
+    """
     if not mise or cwd is None:
-        return {}
+        return None
     out = _run([mise, "ls", "--current", "--json"], cwd=cwd)
+    if out is None:
+        return None
     try:
-        data = json.loads(out or "{}")
+        data = json.loads(out)
     except ValueError:
-        return {}
+        return None
     tools = {}
     for tool, entries in data.items():
-        versions = [e.get("version") for e in entries if e.get("installed", True)]
+        versions = [e.get("version") for e in entries if e.get("installed") is True]
         if versions and versions[0]:
             tools[tool] = str(versions[0])
     return tools
@@ -165,10 +180,12 @@ def print_changes(lines: list[str], limit: int = LIMIT) -> None:
 
 
 def step_line(label: str, was: str | None, now: str | None) -> str:
-    """Рядок кроку: ``mise 2026.11.1 → 2026.11.3`` або ``mise: вже 2026.11.3``;
-    без версії - ``mise оновлено``."""
+    """Рядок кроку: ``mise 2026.11.1 → 2026.11.3``, ``mise: вже 2026.11.3`` (та сама);
+    попередня невідома — ``mise 2026.11.3``; обидві — ``mise оновлено``."""
     if was and now and was != now:
         return f"{label} {was} → {now}"
-    if now:
+    if now and was == now:
         return f"{label}: вже {now}"
+    if now:
+        return f"{label} {now}"
     return f"{label} оновлено"

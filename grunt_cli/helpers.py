@@ -85,10 +85,19 @@ def run_streamed(
             errors="replace",
         )
         assert proc.stdout is not None
-        for line in proc.stdout:
-            lines.append(line)
-            if live and (stage := _ANSI.sub("", line).strip()) and live.search(stage):
-                spinner.update(f"[dim]{escape(status)} {escape(stage)}[/dim]")
+        try:
+            for line in proc.stdout:
+                lines.append(line)
+                if live and (stage := _ANSI.sub("", line).strip()) and live.search(stage):
+                    spinner.update(f"[dim]{escape(status)} {escape(stage)}[/dim]")
+        except BaseException:
+            # Ctrl+C (or any error) here: don't leave the child running on its
+            # own - stop and reap it, as subprocess.run does.
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            proc.stdout.close()
         code = proc.wait()
     return subprocess.CompletedProcess(cmd, code, "".join(lines))
 

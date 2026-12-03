@@ -31,8 +31,10 @@ def test_print_changes_cuts_a_long_list():
 
 def test_python_packages_of_an_interpreter():
     found = versions.python_packages(sys.executable)
-    assert found["click"]  # this environment's packages, canonical names
-    assert versions.python_packages("/no/such/python") == {}
+    assert found and found["click"]  # this environment's packages, canonical names
+    assert versions.python_packages("/no/such/python") == {}  # no venv yet: empty
+    with patch.object(versions, "_run", return_value=None):
+        assert versions.python_packages(sys.executable) is None  # unreadable
 
 
 def test_npm_packages_are_the_installed_direct_ones(tmp_path: Path):
@@ -45,7 +47,8 @@ def test_npm_packages_are_the_installed_direct_ones(tmp_path: Path):
             json.dumps({"version": version})
         )
     assert versions.npm_packages(tmp_path) == {"vue": "3.5.20", "vite": "7.1.0"}
-    assert versions.npm_packages(None) == {}
+    assert versions.npm_packages(None) is None
+    assert versions.npm_packages(tmp_path / "nowhere") is None  # no package.json
 
 
 def test_project_version_static_or_from_the_release_tag(tmp_path: Path):
@@ -91,16 +94,20 @@ def test_mise_tools_reads_the_installed_versions():
             "node": [{"version": "26.14.0", "installed": True}],
             "uv": [{"version": "0.13.10", "installed": True}],
             "missing": [{"version": "1.0", "installed": False}],
+            "unknown": [{"version": "2.0"}],  # configured, not said to be installed
         }
     )
     with patch.object(versions, "_run", return_value=listing):
         assert versions.mise_tools("mise", Path(".")) == {"node": "26.14.0", "uv": "0.13.10"}
-    assert versions.mise_tools(None, Path(".")) == {}
+    with patch.object(versions, "_run", return_value=None):
+        assert versions.mise_tools("mise", Path(".")) is None  # unreadable, not empty
+    assert versions.mise_tools(None, Path(".")) is None
 
 
 def test_step_line():
     assert versions.step_line("mise", "2026.11.1", "2026.12.0") == "mise 2026.11.1 → 2026.12.0"
     assert versions.step_line("mise", "2026.12.0", "2026.12.0") == "mise: вже 2026.12.0"
+    assert versions.step_line("mise", None, "2026.12.0") == "mise 2026.12.0"  # was unknown
     assert versions.step_line("mise", None, None) == "mise оновлено"
 
 
@@ -163,3 +170,54 @@ def test_runtime_step_names_the_versions():
     ):
         assert update._step([sys.executable, "-c", "pass"], "mise", version=["mise", "-V"])
     assert "mise 2026.11.1 → 2026.12.0" in out.get()
+
+
+def test_an_unreadable_snapshot_reports_nothing():
+    """Not «every package removed» when the after-probe failed."""
+    from grunt_cli.commands import update
+
+    with helpers.console.capture() as out:
+        update._report_versions({"fastapi": "0.120.1"}, None)
+        update._report_versions(None, {"fastapi": "0.121.0"})
+    assert out.get() == ""
+    with helpers.console.capture() as out:
+        update._report_versions({"fastapi": "0.120.1"}, {"fastapi": "0.121.0"})
+    assert "fastapi 0.120.1 → 0.121.0" in out.get()
+
+
+def test_an_interrupted_stream_stops_the_child(tmp_path: Path):
+    """Ctrl+C while the output streams: the child is killed and reaped, not left running."""
+    started = tmp_path / "pid"
+    script = (
+        "import os, time, pathlib;"
+        f"pathlib.Path({str(started)!r}).write_text(str(os.getpid()));"
+        "print('[1/4] working', flush=True); time.sleep(60)"
+    )
+
+    class Spinner:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def update(self, text):
+            raise KeyboardInterrupt  # the user pressed Ctrl+C at the first stage
+
+    import os
+
+    with patch.object(helpers.console, "status", lambda *a, **k: Spinner()):
+        try:
+            helpers.run_streamed(
+                [sys.executable, "-c", script], status="x", live=re.compile(r"^\[")
+            )
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("the interrupt must propagate")
+    pid = int(started.read_text())
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return  # gone
+    raise AssertionError(f"child {pid} still running")
