@@ -977,6 +977,9 @@ def _run_npm_install(app_dir: Path) -> bool:
 
 _BACKUP_FILE = re.compile(r"^(\d{8}-\d{6})-database\.")
 # Бази ще немає (сайт створено з --no-migrate): копіювати нічого.
+# Скільки секунд чекати на чужу резервну копію (повна, з файлами, буває довгою)
+_BACKUP_WAIT = 3600
+_NO_WAIT_OPTION = re.compile(r"No such option: --wait")
 _NO_DATABASE = re.compile(r"No such file or directory: \S*grunt\.db|database \S+ does not exist")
 
 
@@ -1023,18 +1026,28 @@ def _backup_before_migrate(site: str | None, wanted: bool | None) -> str | bool 
     cmd = [*grunt_bin, "db", "backup", "--no-files"]
     if site:
         cmd += ["--site", site]
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            cwd=str(bench / "apps" / "grunt"),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+
     try:
-        with console.status("[dim]Роблю резервну копію бази...[/dim]", spinner="dots"):
-            result = subprocess.run(
-                cmd,
-                cwd=str(bench / "apps" / "grunt"),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                check=False,
-            )
+        # Щогодинна копія worker-а може саме йти: чекаємо на неї, а не здаємось
+        with console.status(
+            "[dim]Роблю резервну копію бази (якщо вже йде інша — чекаю на неї)...[/dim]",
+            spinner="dots",
+        ):
+            result = run([*cmd, "--wait", str(_BACKUP_WAIT)])
+            if result.returncode != 0 and _NO_WAIT_OPTION.search(result.stdout or ""):
+                result = run(cmd)  # ядро старіше за --wait
     except OSError as e:
         console.print(f"  [red]✗[/red] Резервну копію не зроблено ({e}) — міграцію не запущено")
         return False

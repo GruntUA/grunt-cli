@@ -1526,7 +1526,24 @@ class TestBackupBeforeMigrate:
         with patch("grunt_cli.commands.update.subprocess.run", return_value=done) as run:
             assert _backup_before_migrate("s1", True) == "20261118-073112"
         cmd = run.call_args.args[0]
-        assert cmd[:4] == ["grunt", "db", "backup", "--no-files"] and cmd[-2:] == ["--site", "s1"]
+        assert cmd[:4] == ["grunt", "db", "backup", "--no-files"]
+        assert cmd[4:] == ["--site", "s1", "--wait", "3600"]
+
+    def test_older_core_without_wait(self, tmp_path, monkeypatch):
+        """Ядро без --wait: повтор без нього, а не зупинена міграція."""
+        from grunt_cli.commands.update import _backup_before_migrate
+
+        self._bench(tmp_path, monkeypatch)
+        no_option = subprocess.CompletedProcess([], 2, stdout="Error: No such option: --wait\n")
+        done = subprocess.CompletedProcess(
+            [], 0, stdout="database  /x/backups/20261118-073112-database.sqlite.zst\n"
+        )
+        with patch(
+            "grunt_cli.commands.update.subprocess.run", side_effect=[no_option, done]
+        ) as run:
+            assert _backup_before_migrate("s1", True) == "20261118-073112"
+        assert "--wait" in run.call_args_list[0].args[0]
+        assert "--wait" not in run.call_args_list[1].args[0]
 
     def test_id_from_the_file_name_not_the_path(self, tmp_path, monkeypatch):
         """Каталог сайту, схожий на id, не плутає розбір."""
