@@ -46,33 +46,74 @@ def _notable(output: str) -> list[str]:
     return seen
 
 
+def run_streamed(
+    cmd: list[str],
+    *,
+    cwd: str | Path | None = None,
+    env: dict[str, str] | None = None,
+    status: str = "",
+    live: re.Pattern[str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Запускає команду, збираючи її stdout+stderr, поки крутиться спінер *status*.
+
+    З *live* — останній рядок виводу, що йому відповідає (стадія: «[3/4] DocType
+    tables…», «Стиснення бази даних (1/2)»), показується в спінері поруч зі
+    *status*: видно, що відбувається, а не лише що щось триває.
+    """
+    title = f"[dim]{status}[/dim]" if status else ""
+    if live is None:  # nothing to show while it runs: read it all at the end
+        with console.status(title, spinner="dots"):
+            return subprocess.run(
+                cmd,
+                cwd=str(cwd) if cwd else None,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                check=False,
+            )
+    lines: list[str] = []
+    with console.status(title, spinner="dots") as spinner:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env={**(env if env is not None else os.environ), "PYTHONUNBUFFERED": "1"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.append(line)
+            if live and (stage := _ANSI.sub("", line).strip()) and live.search(stage):
+                spinner.update(f"[dim]{escape(status)} {escape(stage)}[/dim]")
+        code = proc.wait()
+    return subprocess.CompletedProcess(cmd, code, "".join(lines))
+
+
 def run_captured(
     cmd: list[str],
     *,
     cwd: str | Path | None = None,
     env: dict[str, str] | None = None,
     status: str = "",
+    live: re.Pattern[str] | None = None,
+    keep: re.Pattern[str] | None = None,
 ) -> int:
     """Запускає команду без потоку її виводу в термінал; повертає exit code.
 
-    Успіх — показує лише warning/error рядки логів. Помилка — хвіст виводу,
-    щоб було видно причину. З ``VERBOSE`` — звичайний наскрізний вивід.
+    Успіх — показує лише warning/error рядки логів і рядки, що відповідають
+    *keep* (напр. «hrm: 0.5.0 → 0.6.0»). Помилка — хвіст виводу, щоб було
+    видно причину. *live* — див. :func:`run_streamed`. З ``VERBOSE`` —
+    звичайний наскрізний вивід.
     """
     cwd_str = str(cwd) if cwd else None
     if VERBOSE:
         return subprocess.run(cmd, cwd=cwd_str, env=env, check=False).returncode
 
-    with console.status(f"[dim]{status}[/dim]" if status else "", spinner="dots"):
-        result = subprocess.run(
-            cmd,
-            cwd=cwd_str,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            check=False,
-        )
+    result = run_streamed(cmd, cwd=cwd, env=env, status=status, live=live)
     output = result.stdout or ""
     if result.returncode != 0:
         lines = [_ANSI.sub("", ln) for ln in output.rstrip().splitlines()][-_FAIL_TAIL:]
@@ -81,6 +122,10 @@ def run_captured(
     else:
         for line in _notable(output)[:15]:
             console.print(line, highlight=False)
+        if keep:
+            for raw in output.splitlines():
+                if keep.search(line := _ANSI.sub("", raw).strip()):
+                    console.print(f"    [cyan]{escape(line)}[/cyan]", highlight=False)
     return result.returncode
 
 
@@ -225,7 +270,12 @@ def get_current_site_name() -> str | None:
 
 
 def venv_delegate(
-    *args: str, site: str | None = None, quiet: bool = False, status: str = ""
+    *args: str,
+    site: str | None = None,
+    quiet: bool = False,
+    status: str = "",
+    live: re.Pattern[str] | None = None,
+    keep: re.Pattern[str] | None = None,
 ) -> int:
     """Делегує команду до backend venv grunt CLI і повертає exit code.
 
@@ -249,7 +299,9 @@ def venv_delegate(
         cmd.extend(["--site", site_name])
 
     if quiet:
-        return run_captured(cmd, cwd=grunt_dir or os.getcwd(), env=env, status=status)
+        return run_captured(
+            cmd, cwd=grunt_dir or os.getcwd(), env=env, status=status, live=live, keep=keep
+        )
     result = subprocess.run(cmd, cwd=grunt_dir or os.getcwd(), env=env)
     return result.returncode
 

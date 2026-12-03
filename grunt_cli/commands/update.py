@@ -15,7 +15,7 @@ from pathlib import Path
 
 import click
 
-from grunt_cli import helpers
+from grunt_cli import helpers, versions
 from grunt_cli.commands.restart import installed_units, restart_units
 from grunt_cli.helpers import (
     FRAMEWORK_CLI_MODULE,
@@ -29,6 +29,7 @@ from grunt_cli.helpers import (
     github_repo_path,
     run_captured,
     run_mise,
+    run_streamed,
     venv_delegate,
 )
 
@@ -92,6 +93,7 @@ def _git_pull(path: Path, label: str) -> bool:
     branch_result = _git(path, "rev-parse", "--abbrev-ref", "HEAD")
     branch = branch_result.stdout.strip() if branch_result.returncode == 0 else "?"
     old_hash = _short_head(path)
+    old_version = versions.project_version(path)
 
     console.print(f"  [dim]Оновлюю {label} ({branch})...[/dim]")
 
@@ -111,7 +113,7 @@ def _git_pull(path: Path, label: str) -> bool:
             console.print(f"    [dim]{stderr}[/dim]")
         return False
 
-    _report_change(path, label, old_hash, _short_head(path))
+    _report_change(path, label, old_hash, _short_head(path), old_version=old_version)
     return True
 
 
@@ -189,13 +191,15 @@ def _git_checkout_tag(path: Path, label: str, tag: str | None, force: bool = Fal
         return False
 
     old_hash = _short_head(path)
+    old_version = versions.project_version(path)
     result = _git(path, "checkout", "-q", "--detach", target)
     if result.returncode != 0:
         console.print(f"  [red]✗[/red] {label}: не вдалося перейти на {target}")
         console.print(f"    [dim]{(result.stderr or result.stdout).strip()}[/dim]")
         return False
 
-    was = current or old_hash
+    # З гілки на реліз: версія з pyproject і коміт, а не голий хеш.
+    was = current or (f"{old_version} ({old_hash})" if old_version else old_hash)
     console.print(f"  [green]✓[/green] {label}: {was} → {target}")
     if lost:
         console.print(
@@ -273,14 +277,34 @@ def _prefetch(repos: list[tuple[Path, tuple[str, ...]]]) -> None:
 
 
 def _report_change(
-    path: Path, label: str, old_hash: str, new_hash: str, quiet: bool = False
+    path: Path,
+    label: str,
+    old_hash: str,
+    new_hash: str,
+    quiet: bool = False,
+    old_version: str | None = None,
 ) -> None:
+    """Рядок «що змінилось» з версіями (pyproject/package.json) і комітами + diff --stat.
+
+    \b
+    grunt: оновлено 0.28.0 → 0.29.0 (a1b2c3d → e4f5a6b)
+    grunt: оновлено 0.28.0 (a1b2c3d → e4f5a6b)        версія та сама — нові коміти
+    grunt: вже актуальний 0.28.0 (a1b2c3d)
+    """
+    new_version = versions.project_version(path)
     if old_hash == new_hash:
         if not quiet:
-            console.print(f"  [green]✓[/green] {label}: вже актуальний ({old_hash})")
+            at = f"{new_version} ({old_hash})" if new_version else old_hash
+            console.print(f"  [green]✓[/green] {label}: вже актуальний {at}")
         return
     if not quiet:
-        console.print(f"  [green]✓[/green] {label}: оновлено {old_hash} → {new_hash}")
+        if old_version and new_version and old_version != new_version:
+            what = f"{old_version} → {new_version} ({old_hash} → {new_hash})"
+        elif new_version:
+            what = f"{new_version} ({old_hash} → {new_hash})"
+        else:
+            what = f"{old_hash} → {new_hash}"
+        console.print(f"  [green]✓[/green] {label}: оновлено {what}")
 
     # Відображення статистики змін
     diff_result = _git(path, "diff", "--stat", f"{old_hash}..{new_hash}")
@@ -379,12 +403,25 @@ def _runtime_dir() -> Path | None:
     return None
 
 
-def _step(cmd: list[str], label: str, cwd: Path | None = None, quiet: bool = False) -> bool:
-    """Один крок оновлення рантаймів: ✓ або ⚠ з останнім рядком помилки."""
+def _step(
+    cmd: list[str],
+    label: str,
+    cwd: Path | None = None,
+    quiet: bool = False,
+    version: list[str] | None = None,
+) -> bool:
+    """Один крок оновлення рантаймів: ✓ або ⚠ з останнім рядком помилки.
+
+    З *version* (команда, що друкує версію) рядок успіху каже, з якої версії
+    на яку: ``✓ mise 2026.11.1 → 2026.12.0`` або ``✓ mise: вже 2026.12.0``.
+    """
+    before = versions.tool_version(version) if version else None
     result = subprocess.run(
         cmd, cwd=str(cwd) if cwd else None, capture_output=quiet, text=True, check=False
     )
     if result.returncode == 0:
+        if version:
+            label = versions.step_line(label, before, versions.tool_version(version))
         console.print(f"  [green]✓[/green] {label}")
         return True
     console.print(f"  [yellow]⚠[/yellow]  {label}: завершилось з помилкою")
@@ -428,26 +465,53 @@ def _update_runtimes() -> None:
     if not mise_bin:
         console.print("  [yellow]⚠[/yellow]  mise не знайдено, пропускаю оновлення рантаймів")
     else:
-        _step([mise_bin, "self-update", "--yes"], "mise оновлено", quiet=True)
+        _step(
+            [mise_bin, "self-update", "--yes"],
+            "mise",
+            quiet=True,
+            version=[mise_bin, "--version"],
+        )
         runtime_dir = _runtime_dir()
         if runtime_dir is None:
             console.print("  [dim]mise.toml не знайдено[/dim]")
         else:
             status = "Оновлюю рантайми з mise.toml (Node.js, uv тощо)..."
+            before = versions.mise_tools(mise_bin, runtime_dir)
             if run_mise(runtime_dir, "install", quiet=True, status=status) and run_mise(
                 runtime_dir, "upgrade", quiet=True, status=status
             ):
-                console.print("  [green]✓[/green] Рантайми з mise.toml оновлені")
+                after = versions.mise_tools(mise_bin, runtime_dir)
+                if lines := versions.changes(before, after):
+                    console.print("  [green]✓[/green] Рантайми з mise.toml оновлені:")
+                    versions.print_changes(lines)
+                else:
+                    now = ", ".join(f"{tool} {v}" for tool, v in sorted(after.items()))
+                    console.print(
+                        "  [green]✓[/green] Рантайми з mise.toml: без змін"
+                        + (f" [dim]({now})[/dim]" if now else "")
+                    )
             else:
                 console.print("  [yellow]⚠[/yellow]  Оновлення рантаймів завершилось з помилкою")
 
     # uv міг щойно оновитися через mise — шукаємо його після.
     uv_bin = _project_uv()
     if uv_bin:
-        _step([uv_bin, "python", "upgrade"], "Python оновлено", quiet=True)
+        # Версію Python бачить venv проєкту: він дивиться на теку мінорної версії.
+        python = helpers.get_venv_python()
+        _step(
+            [uv_bin, "python", "upgrade"],
+            "Python" if python else "Python оновлено",
+            quiet=True,
+            version=[python, "--version"] if python else None,
+        )
 
     if os.access(_MANAGED_RCLONE, os.X_OK):
-        _step([str(_MANAGED_RCLONE), "selfupdate"], "rclone оновлено", quiet=True)
+        _step(
+            [str(_MANAGED_RCLONE), "selfupdate"],
+            "rclone",
+            quiet=True,
+            version=[str(_MANAGED_RCLONE), "version"],
+        )
 
 
 _APT_LISTS = Path("/var/lib/apt/lists")
@@ -495,8 +559,9 @@ def _apt_lists_age() -> str | None:
     return f"{hours // 24} д" if hours >= 48 else f"{hours} год"
 
 
-def _apt_upgradable() -> list[tuple[str, bool]]:
-    """Пакети ОС, які можна оновити: (назва, чи з репозиторію безпекових оновлень).
+def _apt_upgradable() -> list[tuple[str, bool, str, str]]:
+    """Пакети ОС, які можна оновити: (назва, чи з репозиторію безпекових оновлень,
+    встановлена версія, нова версія).
 
     Рядок `apt list --upgradable`:
     ``openssl/trixie-security 3.5.1-1+deb13u1 amd64 [upgradable from: 3.5.1-1]``"""
@@ -512,8 +577,11 @@ def _apt_upgradable() -> list[tuple[str, bool]]:
         if "[upgradable from:" not in line or "/" not in line:
             continue
         name, rest = line.split("/", 1)
-        origins = rest.split(" ", 1)[0]
-        packages.append((name, any(o.endswith("-security") for o in origins.split(","))))
+        fields = rest.split()
+        origins, candidate = fields[0], fields[1] if len(fields) > 1 else "?"
+        current = rest.rsplit("[upgradable from:", 1)[1].strip(" ]")
+        security = any(o.endswith("-security") for o in origins.split(","))
+        packages.append((name, security, current, candidate))
     return packages
 
 
@@ -543,16 +611,21 @@ def _check_os_updates() -> None:
     if not packages:
         console.print("  [green]✓[/green] Пакети ОС актуальні")
     else:
-        security = [name for name, is_security in packages if is_security]
-        names = security + [name for name, is_security in packages if not is_security]
-        shown = ", ".join(names[:_OS_LIST_MAX])
-        more = f" і ще {len(names) - _OS_LIST_MAX}" if len(names) > _OS_LIST_MAX else ""
+        # Безпекові першими; у кожного — з якої версії на яку.
+        ordered = sorted(packages, key=lambda p: not p[1])
+        security = [p for p in ordered if p[1]]
         mark = "[red]✗[/red]" if security else "[yellow]⚠[/yellow] "
         of_them = f", з них безпекових: {len(security)}" if security else ""
         console.print(
             f"  {mark} Можна оновити пакетів ОС: {len(packages)}{of_them} — sudo apt upgrade"
         )
-        console.print(f"    [dim]{shown}{more}[/dim]")
+        versions.print_changes(
+            [
+                f"{name} {current} → {candidate}" + (" (безпека)" if is_security else "")
+                for name, is_security, current, candidate in ordered
+            ],
+            limit=_OS_LIST_MAX,
+        )
     if _REBOOT_REQUIRED.exists():
         console.print("  [yellow]⚠[/yellow]  Після оновлення ОС потрібне перезавантаження сервера")
 
@@ -888,6 +961,16 @@ def _update_python_packages() -> bool:
     return False
 
 
+def _report_versions(before: dict[str, str], after: dict[str, str]) -> None:
+    """Під рядками кроку — які пакети змінили версію (нове середовище — скільки встановлено)."""
+    if not before and after:
+        console.print(f"    [dim]встановлено пакетів: {len(after)}[/dim]")
+        return
+    if lines := versions.changes(before, after):
+        console.print(f"  Змінилось пакетів: {len(lines)}")
+        versions.print_changes(lines)
+
+
 def _install_pdf_browser() -> bool:
     """Chromium для друку в PDF (grunt/print/pdf.py фреймворку).
 
@@ -979,8 +1062,18 @@ _BACKUP_FILE = re.compile(r"^(\d{8}-\d{6})-database\.")
 # Бази ще немає (сайт створено з --no-migrate): копіювати нічого.
 # Скільки секунд чекати на чужу резервну копію (повна, з файлами, буває довгою)
 _BACKUP_WAIT = 3600
-_NO_WAIT_OPTION = re.compile(r"No such option: --wait")
+# click < 8.2: «No such option: --wait»; новіший: «No such option '--wait'».
+_NO_WAIT_OPTION = re.compile(r"No such option:? '?--wait")
 _NO_DATABASE = re.compile(r"No such file or directory: \S*grunt\.db|database \S+ does not exist")
+
+
+# Рядок стадії `grunt db backup` без терміналу («Стиснення бази даних (1/2)»):
+# не рядок логу (з часу) і не результат («database  /шлях»).
+_BACKUP_STAGE = re.compile(r"^(?!\d{4}-\d\d-\d\dT)(?!\w+ +/)(?!(Error|Usage|Try) )\S")
+# Стадії `grunt migrate`: «── Site: x ──», «[3/4] DocType tables…».
+_MIGRATE_STAGE = re.compile(r"^(── Site|\[\d+/\d+\])")
+# Застосунок, чию версію міграція записала в базу: «hrm: 0.5.0 → 0.6.0».
+_APP_VERSION = re.compile(r"^[\w.-]+: \S+ → \S+$")
 
 
 def _backup_id(output: str) -> str | None:
@@ -1028,26 +1121,20 @@ def _backup_before_migrate(site: str | None, wanted: bool | None) -> str | bool 
         cmd += ["--site", site]
 
     def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        # Щогодинна копія worker-а може саме йти: чекаємо на неї, а не здаємось.
+        # Стадії копії (ядро пише їх у stderr) видно в спінері.
+        return run_streamed(
             cmd,
-            cwd=str(bench / "apps" / "grunt"),
+            cwd=bench / "apps" / "grunt",
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            check=False,
+            status="Резервна копія бази (чекаю, якщо вже йде інша):",
+            live=_BACKUP_STAGE,
         )
 
     try:
-        # Щогодинна копія worker-а може саме йти: чекаємо на неї, а не здаємось
-        with console.status(
-            "[dim]Роблю резервну копію бази (якщо вже йде інша — чекаю на неї)...[/dim]",
-            spinner="dots",
-        ):
-            result = run([*cmd, "--wait", str(_BACKUP_WAIT)])
-            if result.returncode != 0 and _NO_WAIT_OPTION.search(result.stdout or ""):
-                result = run(cmd)  # ядро старіше за --wait
+        result = run([*cmd, "--wait", str(_BACKUP_WAIT)])
+        if result.returncode != 0 and _NO_WAIT_OPTION.search(result.stdout or ""):
+            result = run(cmd)  # ядро старіше за --wait
     except OSError as e:
         console.print(f"  [red]✗[/red] Резервну копію не зроблено ({e}) — міграцію не запущено")
         return False
@@ -1074,7 +1161,14 @@ def _run_migrations(site: str | None) -> bool:
     if get_current_site() is None:
         console.print("  [yellow]⚠[/yellow]  grunt.site не знайдено")
         return False
-    code = venv_delegate("migrate", site=site, quiet=True, status="Застосовую міграції...")
+    code = venv_delegate(
+        "migrate",
+        site=site,
+        quiet=True,
+        status="Застосовую міграції:",
+        live=_MIGRATE_STAGE,
+        keep=_APP_VERSION,
+    )
     if code == -1:
         console.print("  [yellow]⚠[/yellow]  Backend venv не знайдено (apps/grunt/.venv)")
         return False
@@ -1522,6 +1616,12 @@ def update(
             fetch_plan.append((d, _TAG_FETCH if release else ()))
     _prefetch(fetch_plan)
 
+    # Версії пакетів «до»: кроки 5 і 6 покажуть, з якої версії на яку змінились.
+    start_apps = _find_apps_dir()
+    npm_dir = start_apps / "grunt" if start_apps else None
+    py_before = {} if skip_packages else versions.python_packages(helpers.get_venv_python())
+    npm_before = {} if skip_npm else versions.npm_packages(npm_dir)
+
     updated_something = False
 
     # ── 1. CLI ──────────────────────────────────────────────────────
@@ -1662,6 +1762,7 @@ def update(
             state.mark(key, fp)
         elif _update_python_packages():
             state.mark(key, _deps_fingerprint(*_project_dirs()))
+        _report_versions(py_before, versions.python_packages(helpers.get_venv_python()))
         _install_pdf_browser()
         updated_something = True
         console.print()
@@ -1685,6 +1786,7 @@ def update(
             updated_something = True
         else:
             console.print("  [dim]Grunt app директорія не знайдена[/dim]")
+        _report_versions(npm_before, versions.npm_packages(npm_dir))
         console.print()
     else:
         console.print("[dim]npm пакети пропущено (--skip-npm)[/dim]")

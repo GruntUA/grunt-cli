@@ -308,7 +308,11 @@ class TestOsUpdates:
         assert calls[0] == ["sudo", "-n", "apt-get", "update", "-qq"]
         assert "Списки пакетів ОС оновлено" in out
         assert "Можна оновити пакетів ОС: 3, з них безпекових: 2 — sudo apt upgrade" in out
-        assert "openssl, libssl3t64, curl" in out
+        assert (
+            "openssl 3.5.1-1 → 3.5.1-1+deb13u1 (безпека)"
+            " libssl3t64 3.5.1-1 → 3.5.1-1+deb13u1 (безпека)"
+            " curl 8.14.1-1 → 8.14.1-2"
+        ) in out
 
     def test_without_sudo_uses_existing_lists(self, monkeypatch, tmp_path):
         (tmp_path / "deb.debian.org_dists_trixie_InRelease").touch()
@@ -1512,7 +1516,7 @@ class TestBackupBeforeMigrate:
     def test_not_wanted(self):
         from grunt_cli.commands.update import _backup_before_migrate
 
-        with patch("grunt_cli.commands.update.subprocess.run") as run:
+        with patch("grunt_cli.commands.update.run_streamed") as run:
             assert _backup_before_migrate(None, False) is None
         run.assert_not_called()
 
@@ -1523,11 +1527,27 @@ class TestBackupBeforeMigrate:
         done = subprocess.CompletedProcess(
             [], 0, stdout="database  /x/backups/20261118-073112-database.sqlite.zst\n"
         )
-        with patch("grunt_cli.commands.update.subprocess.run", return_value=done) as run:
+        with patch("grunt_cli.commands.update.run_streamed", return_value=done) as run:
             assert _backup_before_migrate("s1", True) == "20261118-073112"
         cmd = run.call_args.args[0]
         assert cmd[:4] == ["grunt", "db", "backup", "--no-files"]
         assert cmd[4:] == ["--site", "s1", "--wait", "3600"]
+
+    @pytest.mark.parametrize(
+        "error",
+        ["Error: No such option: --wait", "Error: No such option '--wait'. Did you mean '--site'?"],
+    )
+    def test_older_core_without_wait_any_click(self, tmp_path, monkeypatch, error):
+        """Обидва формати повідомлення click (старий і 8.2+) ведуть до повтору без --wait."""
+        from grunt_cli.commands.update import _backup_before_migrate
+
+        self._bench(tmp_path, monkeypatch)
+        no_option = subprocess.CompletedProcess([], 2, stdout=f"{error}\n")
+        done = subprocess.CompletedProcess(
+            [], 0, stdout="database  /x/backups/20261118-073112-database.sqlite.zst\n"
+        )
+        with patch("grunt_cli.commands.update.run_streamed", side_effect=[no_option, done]):
+            assert _backup_before_migrate("s1", True) == "20261118-073112"
 
     def test_older_core_without_wait(self, tmp_path, monkeypatch):
         """Ядро без --wait: повтор без нього, а не зупинена міграція."""
@@ -1538,9 +1558,7 @@ class TestBackupBeforeMigrate:
         done = subprocess.CompletedProcess(
             [], 0, stdout="database  /x/backups/20261118-073112-database.sqlite.zst\n"
         )
-        with patch(
-            "grunt_cli.commands.update.subprocess.run", side_effect=[no_option, done]
-        ) as run:
+        with patch("grunt_cli.commands.update.run_streamed", side_effect=[no_option, done]) as run:
             assert _backup_before_migrate("s1", True) == "20261118-073112"
         assert "--wait" in run.call_args_list[0].args[0]
         assert "--wait" not in run.call_args_list[1].args[0]
@@ -1555,14 +1573,14 @@ class TestBackupBeforeMigrate:
             "database  /s/20200101-000000-database/backups/20261118-073112-database.sqlite.zst\n"
         )
         done = subprocess.CompletedProcess([], 0, stdout=out)
-        with patch("grunt_cli.commands.update.subprocess.run", return_value=done):
+        with patch("grunt_cli.commands.update.run_streamed", return_value=done):
             assert _backup_before_migrate("s1", True) == "20261118-073112"
 
     def test_launch_error_stops_the_migration(self, tmp_path, monkeypatch):
         from grunt_cli.commands.update import _backup_before_migrate
 
         self._bench(tmp_path, monkeypatch)
-        with patch("grunt_cli.commands.update.subprocess.run", side_effect=PermissionError("x")):
+        with patch("grunt_cli.commands.update.run_streamed", side_effect=PermissionError("x")):
             assert _backup_before_migrate("s1", True) is False
 
     def test_no_database_yet_does_not_block(self, tmp_path, monkeypatch):
@@ -1572,7 +1590,7 @@ class TestBackupBeforeMigrate:
         self._bench(tmp_path, monkeypatch)
         out = "FileNotFoundError: [Errno 2] No such file or directory: '/b/sites/s1/grunt.db'\n"
         failed = subprocess.CompletedProcess([], 1, stdout=out)
-        with patch("grunt_cli.commands.update.subprocess.run", return_value=failed):
+        with patch("grunt_cli.commands.update.run_streamed", return_value=failed):
             assert _backup_before_migrate("s1", True) is None
 
     def test_failed_copy_stops_the_migration(self, tmp_path, monkeypatch):
@@ -1580,5 +1598,5 @@ class TestBackupBeforeMigrate:
 
         self._bench(tmp_path, monkeypatch)
         failed = subprocess.CompletedProcess([], 1, stdout="disk full")
-        with patch("grunt_cli.commands.update.subprocess.run", return_value=failed):
+        with patch("grunt_cli.commands.update.run_streamed", return_value=failed):
             assert _backup_before_migrate("s1", True) is False
