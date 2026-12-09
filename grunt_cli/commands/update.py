@@ -1185,6 +1185,51 @@ def _run_migrations(site: str | None) -> bool:
     return True
 
 
+_MAINTENANCE_MESSAGE = "Оновлення системи"
+
+
+def _maintenance(action: str, site: str | None) -> bool | None:
+    """``grunt maintenance on|off --source update`` фреймворку для *site*.
+
+    ``None`` — фреймворк ще не знає цієї команди (старий реліз: click повертає
+    2) або venv немає; ``False`` — команда впала.
+    """
+    message = [_MAINTENANCE_MESSAGE] if action == "on" else []
+    code = venv_delegate(
+        "maintenance", action, *message, "--source", "update", site=site, quiet=True
+    )
+    if code in (2, -1):
+        console.print("  [dim]Режим обслуговування недоступний у цій версії фреймворку[/dim]")
+        return None
+    if code != 0:
+        console.print(f"  [yellow]⚠[/yellow]  grunt maintenance {action} завершилась з помилкою")
+        return False
+    if action == "on":
+        console.print("  [green]✓[/green] Режим обслуговування увімкнено (лише перегляд)")
+    else:
+        console.print("  [green]✓[/green] Режим обслуговування вимкнено")
+    return True
+
+
+def _print_maintenance_left(site_name: str | None) -> None:
+    on_site = f" --site {site_name}" if site_name else ""
+    console.print(
+        "[bold red]Режим обслуговування лишився увімкненим — перевірте сайт і виконайте: "
+        f"grunt maintenance off{on_site}[/bold red]"
+    )
+
+
+def _update_mode_left(site_dir: Path | None) -> bool:
+    """Чи лишився режим обслуговування, увімкнений оновленням (``source: update``)."""
+    flag = site_dir / "maintenance.json" if site_dir else None
+    if flag is None or not flag.is_file():
+        return False
+    try:
+        return json.loads(flag.read_text()).get("source") == "update"
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _restart_production(migrated: bool) -> bool:
     """На проді (є systemd-сервіси проєкту): зібрати фронтенд і перезапустити.
 
@@ -1535,7 +1580,9 @@ def update(
       7. резервна копія бази (grunt db backup --no-files; спитає, без терміналу —
          зробить; --no-backup — без неї), далі grunt migrate (Alembic +
          DocType-таблиці + fixtures). Копія не вдалась — міграції немає. Id
-         копії й команда відкату — у підсумку
+         копії й команда відкату — у підсумку. На час бекапу, міграцій і
+         перезапуску сайт — у режимі обслуговування (лише перегляд, grunt
+         maintenance); збій чи перерване оновлення лишають режим увімкненим
       8. прод (є systemd-сервіси): mise run build + перезапуск сервісів
       9. прибирання: невикористані версії Python (uv) і mise-інструментів,
          кеші uv/npm раз на тиждень (--keep-old — не чистити)
@@ -1800,66 +1847,79 @@ def update(
 
     # ── 7. Міграція БД ──────────────────────────────────────────────
     migrated = True
+    restarted = True
     backup_note: str | None = None
+    # Режим обслуговування, увімкнений цим запуском: на бекап, міграції й перезапуск.
+    maintenance_on = False
     # Відбиток коду рахуємо після пакетів: npm/uv могли переписати lock-файли.
     code_fp = _code_fingerprint(_project_dirs())
-    if not skip_migrate:
-        console.print("[bold cyan]Міграція БД[/bold cyan]")
-        # Один сайт для відбитка, копії й міграції: --site або поточний.
-        site_name = site or helpers.get_current_site_name()
-        bench_dir = get_bench_dir()
-        site_dir = (
-            bench_dir / "sites" / site if site and bench_dir is not None else get_current_site()
-        )
-        key = f"migrate:{site_dir}:{site or ''}"
-        site_conf = site_dir / "grunt.site" if site_dir else None
-        # Конфіг сайту — у ньому список встановлених додатків.
-        fp = (
-            code_fp
-            and hashlib.sha256(
-                code_fp.encode()
-                + (site_conf.read_bytes() if site_conf and site_conf.is_file() else b"")
-            ).hexdigest()
-        )
-        if state.fresh(key, fp):
-            console.print("  [green]✓[/green] Код не змінився з останньої міграції — пропущено")
-        else:
-            snapshot = _backup_before_migrate(site_name, backup)
-            if snapshot is False:
-                migrated = False  # no copy - no migration
-            else:
-                migrated = _run_migrations(site_name)
-                if migrated:
-                    state.mark(key, fp)
-                if isinstance(snapshot, str):
-                    on_site = f" --site {site_name}" if site_name else ""
-                    backup_note = (
-                        f"Копія бази перед міграцією: {snapshot} — відкат: "
-                        f"grunt db restore {snapshot}{on_site}"
-                    )
-        updated_something = True
-        console.print()
-    else:
-        console.print("[dim]Міграція БД пропущена (--skip-migrate)[/dim]")
-        console.print()
-
-    # ── 8. Перезапуск ───────────────────────────────────────────────
-    restarted = True
-    if updated_something and not no_restart:
-        console.print("[bold cyan]Перезапуск[/bold cyan]")
-        key = f"restart:{bench}"
-        fp = None
-        if production and code_fp:
-            fp = hashlib.sha256(f"{code_fp}\0{_runtime_fingerprint()}".encode()).hexdigest()
-        if migrated and state.fresh(key, fp):
-            console.print(
-                "  [green]✓[/green] Код і рантайми не змінились — збірка й перезапуск не потрібні"
+    # Один сайт для відбитка, копії, міграції й режиму обслуговування: --site або поточний.
+    site_name = site or helpers.get_current_site_name()
+    bench_dir = get_bench_dir()
+    site_dir = bench_dir / "sites" / site if site and bench_dir is not None else get_current_site()
+    try:
+        if not skip_migrate:
+            console.print("[bold cyan]Міграція БД[/bold cyan]")
+            key = f"migrate:{site_dir}:{site or ''}"
+            site_conf = site_dir / "grunt.site" if site_dir else None
+            # Конфіг сайту — у ньому список встановлених додатків.
+            fp = (
+                code_fp
+                and hashlib.sha256(
+                    code_fp.encode()
+                    + (site_conf.read_bytes() if site_conf and site_conf.is_file() else b"")
+                ).hexdigest()
             )
+            if state.fresh(key, fp):
+                console.print("  [green]✓[/green] Код не змінився з останньої міграції — пропущено")
+            else:
+                maintenance_on = _maintenance("on", site_name) is True
+                snapshot = _backup_before_migrate(site_name, backup)
+                if snapshot is False:
+                    migrated = False  # no copy - no migration
+                else:
+                    migrated = _run_migrations(site_name)
+                    if migrated:
+                        state.mark(key, fp)
+                    if isinstance(snapshot, str):
+                        on_site = f" --site {site_name}" if site_name else ""
+                        backup_note = (
+                            f"Копія бази перед міграцією: {snapshot} — відкат: "
+                            f"grunt db restore {snapshot}{on_site}"
+                        )
+            updated_something = True
+            console.print()
         else:
-            restarted = _restart_production(migrated)
-            if restarted:
-                state.mark(key, fp)
+            console.print("[dim]Міграція БД пропущена (--skip-migrate)[/dim]")
+            console.print()
+
+        # ── 8. Перезапуск ───────────────────────────────────────────────
+        if updated_something and not no_restart:
+            console.print("[bold cyan]Перезапуск[/bold cyan]")
+            key = f"restart:{bench}"
+            fp = None
+            if production and code_fp:
+                fp = hashlib.sha256(f"{code_fp}\0{_runtime_fingerprint()}".encode()).hexdigest()
+            if migrated and state.fresh(key, fp):
+                console.print(
+                    "  [green]✓[/green] Код і рантайми не змінились —"
+                    " збірка й перезапуск не потрібні"
+                )
+            else:
+                restarted = _restart_production(migrated)
+                if restarted:
+                    state.mark(key, fp)
+            console.print()
+    except KeyboardInterrupt:
+        if maintenance_on or _update_mode_left(site_dir):
+            _print_maintenance_left(site_name)
+        raise
+    # Усе вдалося — вимкнути режим, зокрема залишений минулим невдалим оновленням.
+    if migrated and restarted and (maintenance_on or _update_mode_left(site_dir)):
+        if _maintenance("off", site_name) is not False:
+            maintenance_on = False
         console.print()
+    maintenance_left = maintenance_on or _update_mode_left(site_dir)
 
     # ── 9. Прибирання ───────────────────────────────────────────────
     # Після перезапуску: старий Python може бути потрібен сервісам, доки вони
@@ -1883,6 +1943,8 @@ def update(
     if not updated_something:
         console.print("[yellow]Нічого не оновлено[/yellow]")
     elif restarted and migrated:
+        if maintenance_left:  # `grunt maintenance off` itself failed
+            _print_maintenance_left(site_name)
         console.print("[bold green]✅ Оновлення завершено[/bold green]")
         _print_cleanup_summary(removed, kept, notes)
         if state.skipped:
@@ -1890,5 +1952,7 @@ def update(
                 "  [dim]Кроки без змін пропущено; виконати все: grunt update --full[/dim]"
             )
     else:
+        if maintenance_left:
+            _print_maintenance_left(site_name)
         console.print("[bold red]✗ Оновлення завершено з помилками[/bold red]")
         raise SystemExit(1)
