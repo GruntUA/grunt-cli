@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -126,6 +127,36 @@ def _find_old_supervisors(bench_dir: Path) -> list[int]:
     return found
 
 
+# `grunt update` sends it to a running `grunt serve` to restart it on new runtimes.
+RESTART_SIGNAL = signal.SIGUSR1
+
+
+def _restart_argv() -> tuple[str, list[str]]:
+    """What to exec to start this same `grunt serve` anew.
+
+    The entry script, not ``sys.executable``: its shebang names the interpreter
+    of the reinstalled uv tool, while ``sys.executable`` is the old one.
+    """
+    script = sys.argv[0]
+    if os.sep not in script:
+        script = shutil.which(script) or script
+    if os.path.isfile(script) and os.access(script, os.X_OK):
+        return script, [script, *sys.argv[1:]]
+    # python -m grunt_cli … - nothing better than the same interpreter
+    return sys.executable, [sys.executable, *sys.orig_argv[1:]]
+
+
+def catches_restart(pid: int) -> bool:
+    """Whether a `grunt serve` handles RESTART_SIGNAL (older ones die from it)."""
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("SigCgt:"):
+                return bool(int(line.split()[1], 16) >> (RESTART_SIGNAL - 1) & 1)
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
 def _running(pid: int) -> bool:
     """Alive and not a zombie (an exited child its parent has not reaped yet)."""
     try:
@@ -231,8 +262,7 @@ def _serve_bench(
 
     procs: list[subprocess.Popen] = []
 
-    def shutdown(sig=None, frame=None):
-        console.print("\n[dim]Зупиняю сервери...[/dim]")
+    def stop_children():
         # Each child is a session leader (start_new_session), so pgid == pid and
         # stays valid after mise itself exits. Wait for the whole group, not just
         # mise — otherwise uv/taskiq outliving it get orphaned.
@@ -248,13 +278,28 @@ def _serve_bench(
         for pgid in pgids:
             with contextlib.suppress(ProcessLookupError, OSError):
                 killpg(pgid, signal.SIGKILL)
+
+    def shutdown(sig=None, frame=None):
+        console.print("\n[dim]Зупиняю сервери...[/dim]")
+        stop_children()
         sys.exit(0)
+
+    def restart(sig=None, frame=None):
+        # `grunt update` asks for it after new runtimes/packages: start over on
+        # them in the same terminal - the interpreter, venv and our own code are
+        # picked up anew by exec, the pid (and the terminal's job) stay.
+        signal.signal(RESTART_SIGNAL, signal.SIG_IGN)  # a second request while stopping
+        console.print("\n[dim]Перезапускаю сервери (оновлення)...[/dim]")
+        stop_children()
+        sys.stdout.flush()
+        os.execv(*_restart_argv())
 
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
     # Closed terminal / dropped SSH: children live in their own sessions and
     # would not get the hangup themselves.
     signal.signal(signal.SIGHUP, shutdown)
+    signal.signal(RESTART_SIGNAL, restart)
 
     def suspend(sig=None, frame=None):
         # Ctrl+Z: children live in their own sessions and do not get it - stop
