@@ -121,6 +121,10 @@ grunt serve [OPTIONS]
 #   --frontend-only  Start only Vite
 ```
 
+`kill -USR1 <pid>` restarts a running `grunt serve` in its own terminal: it stops
+the servers and starts itself anew on the current Python, Node.js and packages.
+`grunt update` does this by itself (see below).
+
 ---
 
 ### `grunt update`
@@ -140,6 +144,12 @@ fine-grained token and stores it for that repository only.
 `grunt update` installs exactly the committed lock files and never changes versions.
 Newer packages, the Node.js major and the shadcn-vue components arrive with the
 weekly pull request of each repository's `.github/workflows/deps.yml`.
+
+In development, when a running `grunt serve` of the project is on a replaced
+Python/Node.js or started before the packages changed, `grunt update` restarts it
+(code changes alone are left to `--reload`), so the old runtimes are removed in
+the same run. On production it restarts the systemd services instead.
+`--no-restart` skips both.
 
 ---
 

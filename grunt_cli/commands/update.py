@@ -711,7 +711,8 @@ def _process_user(proc: Path) -> str:
     return f"процес {pid} ({command}, {_age(proc)}) → kill {pid}"
 
 
-def _age(proc: Path) -> str:
+def _started_at(proc: Path) -> float | None:
+    """Час старту процесу (epoch) або None, якщо його вже немає."""
     try:
         start = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
         # btime, не /proc/uptime: у контейнері (LXC) uptime — від старту
@@ -721,9 +722,16 @@ def _age(proc: Path) -> str:
             for line in Path("/proc/stat").read_text().splitlines()
             if line.startswith("btime ")
         )
-        seconds = time.time() - (btime + start / os.sysconf("SC_CLK_TCK"))
+        return btime + start / os.sysconf("SC_CLK_TCK")
     except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def _age(proc: Path) -> str:
+    started = _started_at(proc)
+    if started is None:
         return "?"
+    seconds = time.time() - started
     if seconds >= 86400:
         return f"{int(seconds // 86400)} дн"
     if seconds >= 3600:
@@ -1233,16 +1241,15 @@ def _update_mode_left(site_dir: Path | None) -> bool:
 def _restart_production(migrated: bool) -> bool:
     """На проді (є systemd-сервіси проєкту): зібрати фронтенд і перезапустити.
 
-    У розробці нічого не робить — ``grunt serve`` працює з ``--reload``.
-    Повертає False, якщо перезапуск не вдався.
+    У розробці код підхоплює ``--reload`` ``grunt serve``, а на нові рантайми
+    й пакети його перезапускає _restart_dev_serve. Повертає False, якщо
+    перезапуск прода не вдався.
     """
     bench = get_bench_dir()
     units = installed_units(bench) if bench else []
     if bench is None or not units:
-        console.print(
-            "  [dim]Розробка (сервіси не встановлено): grunt serve підхопить зміни сам;"
-            " після оновлення пакетів перезапустіть його[/dim]"
-        )
+        if bench is not None:
+            _restart_dev_serve(bench)
         return True
     if not migrated:
         console.print(
@@ -1258,6 +1265,169 @@ def _restart_production(migrated: bool) -> bool:
         return False
     console.print("  [green]✓[/green] Фронтенд зібрано")
     return restart_units(units)
+
+
+# Процеси, які `grunt serve` запускає: їх старт — після `uv run`/npm, тож
+# пакети, змінені пізніше, вони ще не бачили.
+_SERVE_CHILD_MARKERS = ("grunt.main:app", "grunt.tasks.worker:broker", "vite")
+
+
+def _process_tree(root: int) -> list[int]:
+    """Усі нащадки процесу *root* (без нього самого)."""
+    children: dict[int, list[int]] = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            ppid = int(stat.read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(int(stat.parent.name))
+    found: list[int] = []
+    queue = [root]
+    while queue:
+        for child in children.get(queue.pop(), []):
+            found.append(child)
+            queue.append(child)
+    return found
+
+
+def _cmdline(pid: int) -> str:
+    try:
+        return (
+            Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        )
+    except OSError:
+        return ""
+
+
+def _serve_stale(pid: int, bench: Path) -> str | None:
+    """Чому `grunt serve` *pid* треба перезапустити, або None — він актуальний.
+
+    \b
+    старий рантайм  він сам чи його процес працює на Python/Node.js, які
+                    оновлення вже замінило (тримає їх від прибирання)
+    нові пакети     venv фреймворку чи node_modules змінились після старту
+                    його серверів (--reload підхоплює код, але не їх)
+    """
+    tree = _process_tree(pid)
+    current = _current_pythons()
+    uv_pythons = Path.home() / ".local" / "share" / "uv" / "python"
+    node_installs = Path.home() / ".local" / "share" / "mise" / "installs" / "node"
+    node = _current_node()
+    for proc in (pid, *tree):
+        try:
+            exe = Path(os.path.realpath(f"/proc/{proc}/exe"))
+        except OSError:
+            continue
+        if exe.is_relative_to(uv_pythons) and not any(exe.is_relative_to(c) for c in current):
+            return "старий Python"
+        if node is not None and exe.is_relative_to(node_installs) and not exe.is_relative_to(node):
+            return "старий Node.js"
+
+    servers = [p for p in tree if any(m in _cmdline(p) for m in _SERVE_CHILD_MARKERS)]
+    starts = [t for p in servers or tree if (t := _started_at(Path(f"/proc/{p}"))) is not None]
+    if not starts:
+        return None
+    started = min(starts)
+    grunt_dir = bench / "apps" / "grunt"
+    marks = [
+        grunt_dir / ".venv" / "pyvenv.cfg",
+        *(grunt_dir / ".venv" / "lib").glob("python*/site-packages"),
+        grunt_dir / "node_modules" / ".package-lock.json",
+    ]
+    for mark in marks:
+        try:
+            if mark.stat().st_mtime > started:
+                return "нові пакети"
+        except OSError:
+            continue
+    return None
+
+
+def _current_node() -> Path | None:
+    """Тека поточного Node.js з mise.toml проєкту (None — невідомо)."""
+    mise_bin = get_mise_bin()
+    runtime_dir = _runtime_dir()
+    if not (mise_bin and runtime_dir):
+        return None
+    which = subprocess.run(
+        [mise_bin, "which", "node"], cwd=str(runtime_dir), capture_output=True, text=True
+    )
+    if which.returncode or not which.stdout.strip():
+        return None
+    # …/installs/node/26.1.0/bin/node → …/installs/node/26.1.0
+    return Path(os.path.realpath(which.stdout.strip())).parent.parent
+
+
+def _restart_dev_serve(bench: Path, timeout: float = 60) -> None:
+    """Перезапустити `grunt serve` цього bench-у, якщо він на старому.
+
+    Він сам перезапускається в своєму терміналі за RESTART_SIGNAL (stop +
+    exec) — тут лише попросити й дочекатися, поки старі процеси підуть, а
+    нові сервери підніматимуться. Після цього прибирання звільнить старі
+    рантайми в тому ж запуску.
+    """
+    from grunt_cli.commands import serve as serve_cmd  # noqa: PLC0415
+
+    if not Path("/proc").is_dir():
+        return
+    pids = serve_cmd._find_old_supervisors(bench)
+    if not pids:
+        console.print("  [dim]Розробка: grunt serve не запущено — перезапускати нічого[/dim]")
+        return
+    for pid in pids:
+        reason = _serve_stale(pid, bench)
+        if reason is None:
+            console.print(
+                f"  [green]✓[/green] grunt serve (PID {pid}) актуальний — код підхопить --reload"
+            )
+            continue
+        if not serve_cmd._running(pid):
+            continue
+        if _proc_state(pid) == "T":
+            console.print(
+                f"  [yellow]⚠[/yellow]  grunt serve (PID {pid}, {reason}) зупинений Ctrl+Z —"
+                " продовжте його (fg) і перезапустіть"
+            )
+            continue
+        if not serve_cmd.catches_restart(pid):
+            # Стара версія CLI: SIGUSR1 її вбив би, а не перезапустив.
+            console.print(
+                f"  [yellow]⚠[/yellow]  grunt serve (PID {pid}, {reason}) ще не вміє"
+                " перезапускатися сам — перезапустіть його вручну (Ctrl+C, grunt serve)"
+            )
+            continue
+        old = set(_process_tree(pid))
+        had_backend = any("grunt.main:app" in _cmdline(p) for p in old)
+        with console.status(f"Перезапускаю grunt serve (PID {pid}, {reason})..."):
+            os.kill(pid, serve_cmd.RESTART_SIGNAL)
+            deadline = time.monotonic() + timeout
+            up = False
+            while time.monotonic() < deadline and serve_cmd._running(pid):
+                tree = set(_process_tree(pid))
+                gone = not any(serve_cmd._running(p) for p in old)
+                up = not had_backend or any("grunt.main:app" in _cmdline(p) for p in tree - old)
+                if gone and up:
+                    break
+                time.sleep(0.3)
+        if not serve_cmd._running(pid):
+            console.print(
+                f"  [red]✗[/red] grunt serve (PID {pid}) не піднявся після перезапуску —"
+                " запустіть його вручну"
+            )
+        elif any(serve_cmd._running(p) for p in old) or not up:
+            console.print(
+                f"  [yellow]⚠[/yellow]  grunt serve (PID {pid}) перезапускається довше"
+                f" {int(timeout)} с — подивіться його термінал"
+            )
+        else:
+            console.print(f"  [green]✓[/green] grunt serve перезапущено (PID {pid}, {reason})")
+
+
+def _proc_state(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return ""
 
 
 def _find_bench_dir() -> Path | None:
@@ -1506,7 +1676,7 @@ _COMPONENTS = ("cli", "framework", "apps", "deps")
     "--no-restart",
     is_flag=True,
     default=False,
-    help="Не збирати фронтенд і не перезапускати сервіси (прод)",
+    help="Не перезапускати сервіси (прод: і не збирати фронтенд) чи grunt serve (розробка)",
 )
 @click.option(
     "--tag",
@@ -1615,7 +1785,7 @@ def update(
       grunt update --apps           тільки додатки + пакети + міграції
       grunt update --skip-migrate   без міграцій БД
       grunt update --no-backup      без резервної копії бази перед міграціями
-      grunt update --no-restart     без збірки фронтенду й перезапуску (прод)
+      grunt update --no-restart     без перезапуску сервісів чи grunt serve
       grunt update --no-deps        без перевстановлення залежностей
       grunt update --tag            фреймворк і додатки — на найновіші релізи
       grunt update framework --tag v0.2.0   закріпити (або відкотити) версію
