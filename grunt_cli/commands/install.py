@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from pathlib import Path
 
 import click
@@ -12,6 +13,7 @@ from grunt_cli.helpers import (
     clone_grunt,
     console,
     run_mise,
+    write_private,
 )
 
 
@@ -62,8 +64,11 @@ def install(project_name: str, repo: str, branch: str) -> None:
     (sites_dir / "currentsite.txt").write_text("default")
 
     # 4. .env
-    env_content = "DEBUG=true\nDATABASE_URL=sqlite+aiosqlite:///./grunt.db\nSECRET_KEY=change-me\n"
-    (site_dir / ".env").write_text(env_content)
+    env_content = (
+        "DEBUG=true\nDATABASE_URL=sqlite+aiosqlite:///./grunt.db\n"
+        f"SECRET_KEY={secrets.token_hex(32)}\nPASSWORD_PEPPER={secrets.token_hex(32)}\n"
+    )
+    write_private(site_dir / ".env", env_content)
 
     # 5. Встановлення всього через mise
     run_mise(bench_dir, "install", config_file=grunt_dir / "mise.toml")

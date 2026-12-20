@@ -15,6 +15,7 @@ from grunt_cli.helpers import (
     resolve_site_api,
     save_token,
     token_file,
+    write_private,
 )
 
 # ── resolve_site_api ────────────────────────────────────────────
@@ -63,6 +64,15 @@ class TestTokenManagement:
             save_token("test-token-123")
             assert fake_token_file.read_text() == "test-token-123"
             assert get_token() == "test-token-123"
+            assert fake_token_file.stat().st_mode & 0o777 == 0o600
+
+    def test_write_private_tightens_an_existing_file(self, tmp_path):
+        env = tmp_path / ".env"
+        env.write_text("old")
+        env.chmod(0o664)
+        write_private(env, "SECRET_KEY=x\n")
+        assert env.read_text() == "SECRET_KEY=x\n"
+        assert env.stat().st_mode & 0o777 == 0o600
 
     def test_get_token_missing(self, tmp_path):
         fake_token_file = tmp_path / ".grunt_token"
