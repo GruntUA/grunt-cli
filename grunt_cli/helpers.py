@@ -227,8 +227,16 @@ def get_token() -> str | None:
     return tf.read_text().strip() if tf.exists() else None
 
 
+def write_private(path: Path, text: str) -> None:
+    """Write *text* to *path* readable by the owner alone (0600) - a site .env
+    holds its signing key, password pepper and DB credentials."""
+    path.touch(mode=0o600)
+    path.chmod(0o600)
+    path.write_text(text)
+
+
 def save_token(token: str) -> None:
-    token_file().write_text(token)
+    write_private(token_file(), token)
 
 
 def auth_headers() -> dict[str, str]:

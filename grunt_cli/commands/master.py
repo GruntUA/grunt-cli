@@ -13,6 +13,7 @@ from grunt_cli.helpers import (
     clone_grunt,
     console,
     run_mise,
+    write_private,
 )
 
 _DB_CHOICES = {
@@ -124,8 +125,12 @@ def master(repo: str, branch: str) -> None:
 
     # ── 6. .env ───────────────────────────────────────────────────────
     secret = secrets.token_hex(32)
-    env_content = f"DEBUG=true\nDATABASE_URL={db_url}\nSECRET_KEY={secret}\n"
-    (site_dir / ".env").write_text(env_content)
+    # PASSWORD_PEPPER keys the password hashes: keep it with the backups.
+    env_content = (
+        f"DEBUG=true\nDATABASE_URL={db_url}\nSECRET_KEY={secret}\n"
+        f"PASSWORD_PEPPER={secrets.token_hex(32)}\n"
+    )
+    write_private(site_dir / ".env", env_content)
     console.print("[green]✓[/green] SECRET_KEY згенеровано")
 
     # ── 7. Клонування фреймворку ──────────────────────────────────────
