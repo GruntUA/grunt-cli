@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/GruntUA/Grunt/master/public/favicon.svg" alt="Ґрунт" width="64">
+
 # Grunt CLI
 
 Command-line interface for managing [Grunt Framework](https://github.com/GruntUA/Grunt) projects and applications.
