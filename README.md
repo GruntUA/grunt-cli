@@ -140,6 +140,10 @@ grunt update framework    # framework + packages, npm, migrations
 grunt update apps         # apps + packages, npm, migrations
 ```
 
+Run it inside the project: without a project, or without a site to migrate,
+`grunt update` stops before changing anything. `--site <name>` picks another site,
+`--skip-migrate` does not need one.
+
 For a private GitHub repository `grunt update` (like `grunt app get`) asks for a
 fine-grained token and stores it for that repository only.
 

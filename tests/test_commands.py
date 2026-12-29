@@ -378,6 +378,7 @@ class TestUpdate:
             assert update._install_pdf_browser()
         run.assert_not_called()
 
+    @patch("grunt_cli.commands.update._require_project", new=lambda *a, **kw: None)
     @patch("grunt_cli.commands.update._restart_production", return_value=True)
     @patch("grunt_cli.commands.update._backup_before_migrate", new=lambda *a: None)
     @patch("grunt_cli.commands.update._run_migrations", return_value=True)
@@ -397,6 +398,7 @@ class TestUpdate:
         assert "Grunt framework не знайдено" in result.output
         assert "Директорію додатків не знайдено" in result.output
 
+    @patch("grunt_cli.commands.update._require_project", new=lambda *a, **kw: None)
     @patch("grunt_cli.commands.update._restart_production", return_value=True)
     @patch("grunt_cli.commands.update._backup_before_migrate", new=lambda *a: None)
     @patch("grunt_cli.commands.update._run_migrations", return_value=True)
@@ -423,6 +425,7 @@ class TestUpdate:
         assert result.exit_code == 0, result.output
         assert order == ["runtimes", "deps grunt"]
 
+    @patch("grunt_cli.commands.update._require_project", new=lambda *a, **kw: None)
     @patch("grunt_cli.commands.update._restart_production", return_value=True)
     @patch("grunt_cli.commands.update._backup_before_migrate", new=lambda *a: None)
     @patch("grunt_cli.commands.update._run_migrations", return_value=True)
@@ -515,7 +518,10 @@ class TestUpdateRestart:
     def _bench(tmp_path, monkeypatch, units: tuple[str, ...]):
         bench = tmp_path / "mlt_prod"
         (bench / "apps" / "grunt").mkdir(parents=True)
-        (bench / "sites").mkdir()
+        for name in ("mlt.site", "other.site"):
+            (bench / "sites" / name).mkdir(parents=True)
+            (bench / "sites" / name / "grunt.site").write_text("{}")
+        (bench / "sites" / "currentsite.txt").write_text("mlt.site")
         systemd = tmp_path / "systemd"
         systemd.mkdir()
         for unit in units:
@@ -1429,6 +1435,7 @@ class TestCleanup:
         monkeypatch.setattr(update.subprocess, "run", slow)
         update._quick(["/bin/npm", "cache", "verify"])  # не падає і не висить
 
+    @patch("grunt_cli.commands.update._require_project", new=lambda *a, **kw: None)
     @patch("grunt_cli.commands.update._update_python_packages")
     @patch("grunt_cli.commands.update._run_npm_install")
     @patch("grunt_cli.commands.update._update_runtimes")

@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import click
+from rich.markup import escape
 
 from grunt_cli import helpers, versions
 from grunt_cli.commands.restart import installed_units, restart_units
@@ -1172,7 +1173,7 @@ def _run_migrations(site: str | None) -> bool:
 
     Окремим процесом із venv проєкту — там уже новий код після git pull.
     """
-    if get_current_site() is None:
+    if site is None and get_current_site() is None:
         console.print("  [yellow]⚠[/yellow]  grunt.site не знайдено")
         return False
     code = venv_delegate(
@@ -1444,6 +1445,33 @@ def _find_apps_dir() -> Path | None:
     if site and (site / "apps").is_dir():
         return site / "apps"
     return None
+
+
+def _target_site_dir(site: str | None) -> Path | None:
+    """Директорія сайту, який оновлюємо: --site або поточний."""
+    bench = get_bench_dir()
+    return bench / "sites" / site if site and bench is not None else get_current_site()
+
+
+def _require_project(site: str | None, *, need_site: bool) -> None:
+    """Зупинити оновлення до першої зміни, якщо немає проєкту чи сайту для міграції."""
+    apps_dir = _find_apps_dir()
+    if apps_dir is None or not (apps_dir / "grunt").is_dir():
+        console.print(
+            f"[red]✗[/red] Проєкт Grunt не знайдено: {escape(str(Path.cwd()))}", soft_wrap=True
+        )
+        console.print("  Перейдіть у папку проєкту (де є apps/ і sites/) і повторіть.")
+        console.print("  Оновити лише сам CLI: [cyan]grunt update cli[/cyan]")
+        raise SystemExit(1)
+    if not need_site:
+        return
+    site_dir = _target_site_dir(site)
+    if site_dir is None or not (site_dir / "grunt.site").is_file():
+        name = f": {escape(site)}" if site else ""
+        console.print(f"[red]✗[/red] Сайт не знайдено{name}", soft_wrap=True)
+        console.print("  Вкажіть наявний сайт: [cyan]grunt update --site <домен>[/cyan]")
+        console.print("  Оновити без міграцій БД: [cyan]grunt update --skip-migrate[/cyan]")
+        raise SystemExit(1)
 
 
 def _get_cli_dir() -> Path | None:
@@ -1734,6 +1762,10 @@ def update(
     """Оновити CLI, фреймворк, додатки, пакети та схему БД.
 
     \b
+    Запускати в папці проєкту: без проєкту чи сайту оновлення не почнеться
+    (поза проєктом працює лише grunt update cli).
+
+    \b
     Послідовність:
       1. git fetch + rebase для CLI
       2. ОС (Debian/Ubuntu): apt-get update і перелік пакетів, які можна
@@ -1821,6 +1853,8 @@ def update(
 
     console.print("[bold]⚡ Grunt Update[/bold]")
     console.print()
+    if not cli_only:
+        _require_project(site, need_site=not skip_migrate)
 
     # ── 0. git fetch усіх репозиторіїв разом ────────────────────────
     _prefetched.clear()
@@ -2025,8 +2059,7 @@ def update(
     code_fp = _code_fingerprint(_project_dirs())
     # Один сайт для відбитка, копії, міграції й режиму обслуговування: --site або поточний.
     site_name = site or helpers.get_current_site_name()
-    bench_dir = get_bench_dir()
-    site_dir = bench_dir / "sites" / site if site and bench_dir is not None else get_current_site()
+    site_dir = _target_site_dir(site)
     try:
         if not skip_migrate:
             console.print("[bold cyan]Міграція БД[/bold cyan]")
