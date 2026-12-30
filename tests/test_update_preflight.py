@@ -80,6 +80,24 @@ def test_unknown_site_nothing_runs(tmp_path, monkeypatch):
     assert steps == []
 
 
+def test_explicit_site_in_a_project_without_sites_dir(tmp_path, monkeypatch):
+    """The site is the project root itself: only its own name is a valid --site."""
+    root = tmp_path / SITE
+    (root / "apps" / "grunt").mkdir(parents=True)
+    (root / "grunt.site").write_text("{}")
+    monkeypatch.chdir(root)
+
+    result, steps = _run("--site", "typo.site")
+    assert result.exit_code == 1
+    assert "Сайт не знайдено: typo.site" in result.output
+    assert steps == []
+
+    for args in ((), ("--site", SITE)):
+        result, steps = _run(*args)
+        assert result.exit_code == 0, result.output
+        assert "migrate" in steps
+
+
 @pytest.mark.parametrize(
     ("current", "args", "migrates"),
     [(True, (), True), (False, ("--site", SITE), True), (False, ("--skip-migrate",), False)],

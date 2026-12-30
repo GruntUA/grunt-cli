@@ -1449,8 +1449,13 @@ def _find_apps_dir() -> Path | None:
 
 def _target_site_dir(site: str | None) -> Path | None:
     """Директорія сайту, який оновлюємо: --site або поточний."""
-    bench = get_bench_dir()
-    return bench / "sites" / site if site and bench is not None else get_current_site()
+    if site and (bench := get_bench_dir()) is not None:
+        return bench / "sites" / site
+    current = get_current_site()
+    # Без sites/ сайт у проєкті один — іншу назву поточним сайтом не підміняємо.
+    if site and current is not None and current.name != site:
+        return None
+    return current
 
 
 def _require_project(site: str | None, *, need_site: bool) -> None:
